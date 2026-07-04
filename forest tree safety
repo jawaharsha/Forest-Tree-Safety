@@ -1,0 +1,559 @@
+/************************************************************
+ * IoT-Based Forest Tree Safety System
+ * ESP32 + Blynk + GPS + GSM + All Sensors
+ * OPTIMIZED VERSION - Resolves Serial Port Conflicts
+ ************************************************************/
+
+// ================= BLYNK CREDENTIALS =================
+#define BLYNK_TEMPLATE_ID "TMPL3zTtI42Ge"
+#define BLYNK_TEMPLATE_NAME "Forest Tree"
+#define BLYNK_AUTH_TOKEN "KIjzI_4zPx3rWH4VTcHK81U6V0q7naE3"
+#define BLYNK_PRINT Serial
+#define BLYNK_NO_BUILTIN
+
+// ================= LIBRARIES =================
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <HardwareSerial.h>
+#include <TinyGPS++.h>
+
+// ================= WiFi CREDENTIALS =================
+char ssid[] = "1234";
+char pass[] = "12345678";
+
+// ================= SENSOR PINS =================
+#define PIR_SENSOR_PIN     13
+#define TILT_SENSOR_PIN    12
+#define FLAME_SENSOR_PIN   14
+#define SMOKE_SENSOR_PIN   34
+#define BUZZER_PIN         27
+
+// ================= RS485 PINS (UART2) =================
+#define RS485_RX   22
+#define RS485_TX   23
+#define DE_PIN     25
+#define RE_PIN     26
+
+// ================= GPS PINS (UART1) =================
+#define GPS_RX     16
+#define GPS_TX     17
+
+// ================= GSM PINS (Software Serial Alternative) =================
+#define GSM_RX     32
+#define GSM_TX     33
+
+// ================= BLYNK VIRTUAL PINS =================
+#define VPIN_PIR           V0
+#define VPIN_TILT          V1
+#define VPIN_FLAME         V2
+#define VPIN_SMOKE         V3
+#define VPIN_WIND_SPEED    V4
+#define VPIN_ALERT_STATUS  V5
+#define VPIN_BUZZER        V6
+#define VPIN_SYSTEM_STATUS V7
+#define VPIN_GPS_LAT       V8
+#define VPIN_GPS_LNG       V9
+#define VPIN_GPS_MAP       V10
+
+// ================= THRESHOLDS =================
+#define SMOKE_THRESHOLD      400
+#define WIND_THRESHOLD_KMH   40
+#define ALERT_INTERVAL       10000
+#define LOOP_DELAY           5000
+#define BLYNK_SEND_INTERVAL  2000
+#define NOTIFICATION_INTERVAL 20000
+#define SMS_SEND_INTERVAL    60000  // 1 minute between SMS
+
+// ================= GSM PHONE NUMBER =================
+#define EMERGENCY_PHONE "+919876543210"  // ⚠ CHANGE THIS to your phone number
+
+// ================= SENSOR VARIABLES =================
+bool pirDetected = false;
+bool tiltDetected = false;
+bool flameDetected = false;
+int smokeLevel = 0;
+float windSpeedKmh = 0;
+bool alertActive = false;
+
+// ================= GPS VARIABLES =================
+double gpsLatitude = 0.0;
+double gpsLongitude = 0.0;
+bool gpsValid = false;
+
+// ================= TIMING VARIABLES =================
+unsigned long lastAlertTime = 0;
+unsigned long lastBlynkSend = 0;
+unsigned long lastDisplayTime = 0;
+unsigned long lastGPSRead = 0;
+unsigned long lastSMSSent = 0;
+
+// Notification timers
+unsigned long lastPirNotification = 0;
+unsigned long lastTiltNotification = 0;
+unsigned long lastFlameNotification = 0;
+unsigned long lastSmokeNotification = 0;
+unsigned long lastWindNotification = 0;
+
+// Previous states
+bool prevPirDetected = false;
+bool prevTiltDetected = false;
+bool prevFlameDetected = false;
+bool prevSmokeHigh = false;
+bool prevWindHigh = false;
+
+// GSM status
+bool gsmReady = false;
+bool smsSent = false;
+
+// ================= SERIAL OBJECTS =================
+HardwareSerial rs485(2);      // UART2 for RS485
+HardwareSerial gpsSerial(1);  // UART1 for GPS
+HardwareSerial gsmSerial(2);  // We'll use UART2 time-multiplexed OR software serial
+
+// ================= GPS OBJECT =================
+TinyGPSPlus gps;
+
+// ================= MODBUS REQUEST =================
+uint8_t requestFrame[] = {
+  0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x84, 0x0A
+};
+
+// ================= CRC FUNCTION =================
+uint16_t modbusCRC(uint8_t *buf, int len) {
+  uint16_t crc = 0xFFFF;
+  for (int pos = 0; pos < len; pos++) {
+    crc ^= buf[pos];
+    for (int i = 0; i < 8; i++) {
+      if (crc & 1) crc = (crc >> 1) ^ 0xA001;
+      else crc >>= 1;
+    }
+  }
+  return crc;
+}
+
+void preTransmission() {
+  digitalWrite(DE_PIN, HIGH);
+  digitalWrite(RE_PIN, HIGH);
+}
+
+void postTransmission() {
+  digitalWrite(DE_PIN, LOW);
+  digitalWrite(RE_PIN, LOW);
+}
+
+// ================= GSM FUNCTIONS =================
+void initGSM() {
+  Serial.println("\n📱 Initializing GSM Module...");
+  
+  // Use UART2 temporarily for GSM initialization
+  Serial2.begin(9600, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(3000);
+  
+  // Test AT command
+  Serial2.println("AT");
+  delay(1000);
+  if (Serial2.available()) {
+    String response = Serial2.readString();
+    if (response.indexOf("OK") >= 0) {
+      Serial.println("✅ GSM Module Responding");
+      gsmReady = true;
+    }
+  }
+  
+  if (gsmReady) {
+    // Set SMS mode to text
+    Serial2.println("AT+CMGF=1");
+    delay(1000);
+    Serial2.readString(); // Clear buffer
+    
+    Serial.println("✅ GSM Ready for SMS");
+  } else {
+    Serial.println("⚠ GSM Module Not Detected (continuing without SMS)");
+  }
+  
+  // Switch back to RS485 mode
+  Serial2.end();
+  rs485.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
+}
+
+void sendSMSAlert(String message) {
+  if (!gsmReady) return;
+  
+  unsigned long currentTime = millis();
+  if (currentTime - lastSMSSent < SMS_SEND_INTERVAL) {
+    return; // Prevent SMS flooding
+  }
+  
+  Serial.println("\n📤 Sending SMS Alert...");
+  
+  // Temporarily switch Serial2 to GSM
+  rs485.end();
+  Serial2.begin(9600, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(500);
+  
+  // Send SMS
+  Serial2.println("AT+CMGS=\"" + String(EMERGENCY_PHONE) + "\"");
+  delay(1000);
+  
+  String smsContent = "🚨 FOREST ALERT 🚨\n";
+  smsContent += message;
+  if (gpsValid) {
+    smsContent += "\n📍 Location:\n";
+    smsContent += "Lat: " + String(gpsLatitude, 6) + "\n";
+    smsContent += "Lng: " + String(gpsLongitude, 6);
+    smsContent += "\nMap: https://maps.google.com/?q=" + String(gpsLatitude, 6) + "," + String(gpsLongitude, 6);
+  }
+  
+  Serial2.print(smsContent);
+  delay(500);
+  Serial2.write(26); // Ctrl+Z to send
+  delay(5000);
+  
+  // Read response
+  if (Serial2.available()) {
+    String response = Serial2.readString();
+    Serial.println("GSM Response: " + response);
+    if (response.indexOf("OK") >= 0) {
+      Serial.println("✅ SMS Sent Successfully");
+      smsSent = true;
+      lastSMSSent = currentTime;
+    }
+  }
+  
+  // Switch back to RS485
+  Serial2.end();
+  rs485.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
+}
+
+// ================= GPS FUNCTIONS =================
+void readGPS() {
+  if (millis() - lastGPSRead >= 1000) { // Read GPS every second
+    while (gpsSerial.available() > 0) {
+      char c = gpsSerial.read();
+      if (gps.encode(c)) {
+        if (gps.location.isValid()) {
+          gpsLatitude = gps.location.lat();
+          gpsLongitude = gps.location.lng();
+          gpsValid = true;
+        }
+      }
+    }
+    lastGPSRead = millis();
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Pin Configuration
+  pinMode(PIR_SENSOR_PIN, INPUT);
+  pinMode(TILT_SENSOR_PIN, INPUT);
+  pinMode(FLAME_SENSOR_PIN, INPUT);
+  pinMode(SMOKE_SENSOR_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(DE_PIN, OUTPUT);
+  pinMode(RE_PIN, OUTPUT);
+  
+  digitalWrite(DE_PIN, LOW);
+  digitalWrite(RE_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // RS485 Initialization (UART2)
+  rs485.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
+  
+  // GPS Initialization (UART1)
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+
+  Serial.println("========================================");
+  Serial.println(" 🌲 Forest Tree Safety System 🌲 ");
+  Serial.println(" GPS + GSM + Blynk IoT Enabled ");
+  Serial.println("========================================\n");
+
+  // Connect to WiFi and Blynk
+  Serial.print("Connecting to WiFi");
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+  
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.print(".");
+    delay(500);
+  }
+  
+  Serial.println("\n✅ WiFi Connected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+  
+  // Wait for Blynk connection
+  int attempts = 0;
+  while (!Blynk.connected() && attempts < 20) {
+    Blynk.run();
+    Serial.print(".");
+    delay(500);
+    attempts++;
+  }
+  
+  if (Blynk.connected()) {
+    Serial.println("\n✅ Blynk Connected!");
+    Blynk.virtualWrite(VPIN_SYSTEM_STATUS, "System Online");
+    Blynk.virtualWrite(VPIN_ALERT_STATUS, "Normal - All Sensors Ready");
+    Blynk.logEvent("system_online");
+  }
+  
+  // Initialize GSM (if available)
+  initGSM();
+  
+  Serial.println("\n========================================");
+  Serial.println("✅ System Ready - All Components Active");
+  Serial.println("📡 Monitoring:");
+  Serial.println("   - PIR Motion Sensor");
+  Serial.println("   - Tilt Sensor");
+  Serial.println("   - Flame Sensor");
+  Serial.println("   - Smoke Sensor");
+  Serial.println("   - Wind Speed (Anemometer)");
+  Serial.println("   - GPS Location");
+  if (gsmReady) Serial.println("   - GSM SMS Alerts");
+  Serial.println("========================================\n");
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+  Blynk.run();
+  
+  readSensors();
+  readWindSpeedRS485();
+  readGPS();
+  checkAlerts();
+  sendToBlynk();
+  
+  if (millis() - lastDisplayTime >= LOOP_DELAY) {
+    displayStatus();
+    lastDisplayTime = millis();
+  }
+  
+  delay(500);
+}
+
+// ================= READ ALL SENSORS =================
+void readSensors() {
+  int pirValue = digitalRead(PIR_SENSOR_PIN);
+  int tiltValue = digitalRead(TILT_SENSOR_PIN);
+  int flameValue = digitalRead(FLAME_SENSOR_PIN);
+  
+  pirDetected   = (pirValue == HIGH);
+  tiltDetected  = (tiltValue == HIGH);
+  flameDetected = (flameValue == LOW);
+  smokeLevel    = analogRead(SMOKE_SENSOR_PIN);
+}
+
+// ================= READ RS485 WIND SPEED =================
+void readWindSpeedRS485() {
+  preTransmission();
+  rs485.write(requestFrame, sizeof(requestFrame));
+  rs485.flush();
+  postTransmission();
+
+  delay(100);
+
+  uint8_t response[7];
+  int index = 0;
+  unsigned long startTime = millis();
+
+  while (millis() - startTime < 200) {
+    if (rs485.available()) {
+      response[index++] = rs485.read();
+    }
+  }
+
+  if (index == 7) {
+    uint16_t crcReceived = response[5] | (response[6] << 8);
+    uint16_t crcCalculated = modbusCRC(response, 5);
+
+    if (crcReceived == crcCalculated) {
+      uint16_t raw = (response[3] << 8) | response[4];
+      float windSpeed_ms = raw * 0.1;
+      windSpeedKmh = windSpeed_ms * 3.6;
+    }
+  }
+}
+
+// ================= SEND PUSH NOTIFICATIONS =================
+void sendPushNotifications() {
+  if (!Blynk.connected()) return;
+  
+  unsigned long currentTime = millis();
+  bool smokeHigh = (smokeLevel > SMOKE_THRESHOLD);
+  bool windHigh = (windSpeedKmh > WIND_THRESHOLD_KMH);
+  
+  String locationInfo = "";
+  if (gpsValid) {
+    locationInfo = " GPS: " + String(gpsLatitude, 6) + ", " + String(gpsLongitude, 6);
+  }
+  
+  // PIR Motion
+  if (pirDetected && (!prevPirDetected || (currentTime - lastPirNotification >= NOTIFICATION_INTERVAL))) {
+    Blynk.logEvent("pir_motion", "Motion detected near tree!" + locationInfo);
+    sendSMSAlert("Motion detected near tree!");
+    lastPirNotification = currentTime;
+    Serial.println("\n🚨 PIR Alert Sent");
+  }
+  
+  // Tilt
+  if (tiltDetected && (!prevTiltDetected || (currentTime - lastTiltNotification >= NOTIFICATION_INTERVAL))) {
+    Blynk.logEvent("tree_tilt", "CRITICAL: Tree tilting!" + locationInfo);
+    sendSMSAlert("CRITICAL: Tree is tilting!");
+    lastTiltNotification = currentTime;
+    Serial.println("\n🚨 Tilt Alert Sent");
+  }
+  
+  // Flame
+  if (flameDetected && (!prevFlameDetected || (currentTime - lastFlameNotification >= NOTIFICATION_INTERVAL))) {
+    Blynk.logEvent("fire_alert", "FIRE ALERT! Fire detected!" + locationInfo);
+    sendSMSAlert("FIRE DETECTED in forest area!");
+    lastFlameNotification = currentTime;
+    Serial.println("\n🚨 Fire Alert Sent");
+  }
+  
+  // Smoke
+  if (smokeHigh && (!prevSmokeHigh || (currentTime - lastSmokeNotification >= NOTIFICATION_INTERVAL))) {
+    String msg = "High smoke: " + String(smokeLevel) + locationInfo;
+    Blynk.logEvent("smoke_detected", msg);
+    sendSMSAlert("High smoke level: " + String(smokeLevel));
+    lastSmokeNotification = currentTime;
+    Serial.println("\n🚨 Smoke Alert Sent");
+  }
+  
+  // Wind
+  if (windHigh && (!prevWindHigh || (currentTime - lastWindNotification >= NOTIFICATION_INTERVAL))) {
+    String msg = "High wind: " + String(windSpeedKmh, 1) + " km/h" + locationInfo;
+    Blynk.logEvent("high_wind", msg);
+    sendSMSAlert("High wind speed: " + String(windSpeedKmh, 1) + " km/h");
+    lastWindNotification = currentTime;
+    Serial.println("\n🚨 Wind Alert Sent");
+  }
+  
+  prevPirDetected = pirDetected;
+  prevTiltDetected = tiltDetected;
+  prevFlameDetected = flameDetected;
+  prevSmokeHigh = smokeHigh;
+  prevWindHigh = windHigh;
+}
+
+// ================= CHECK ALERTS =================
+void checkAlerts() {
+  alertActive = false;
+  String alertMessage = "";
+
+  if (pirDetected) {
+    alertActive = true;
+    alertMessage += "Movement! ";
+  }
+  if (tiltDetected) {
+    alertActive = true;
+    alertMessage += "Tree Tilting! ";
+  }
+  if (flameDetected) {
+    alertActive = true;
+    alertMessage += "Fire! ";
+  }
+  if (smokeLevel > SMOKE_THRESHOLD) {
+    alertActive = true;
+    alertMessage += "Smoke! ";
+  }
+  if (windSpeedKmh > WIND_THRESHOLD_KMH) {
+    alertActive = true;
+    alertMessage += "High Wind! ";
+  }
+
+  sendPushNotifications();
+
+  if (alertActive && millis() - lastAlertTime >= ALERT_INTERVAL) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    if (Blynk.connected()) {
+      Blynk.virtualWrite(VPIN_ALERT_STATUS, alertMessage);
+    }
+    lastAlertTime = millis();
+  } else if (!alertActive) {
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+// ================= SEND DATA TO BLYNK =================
+void sendToBlynk() {
+  if (Blynk.connected() && millis() - lastBlynkSend >= BLYNK_SEND_INTERVAL) {
+    Blynk.virtualWrite(VPIN_PIR, pirDetected ? 1 : 0);
+    Blynk.virtualWrite(VPIN_TILT, tiltDetected ? 1 : 0);
+    Blynk.virtualWrite(VPIN_FLAME, flameDetected ? 1 : 0);
+    Blynk.virtualWrite(VPIN_SMOKE, smokeLevel);
+    Blynk.virtualWrite(VPIN_WIND_SPEED, (int)(windSpeedKmh * 10));
+    Blynk.virtualWrite(VPIN_BUZZER, alertActive ? 1 : 0);
+    
+    if (gpsValid) {
+      Blynk.virtualWrite(VPIN_GPS_LAT, gpsLatitude);
+      Blynk.virtualWrite(VPIN_GPS_LNG, gpsLongitude);
+      Blynk.virtualWrite(VPIN_GPS_MAP, 1, gpsLatitude, gpsLongitude, "Tree Location");
+    }
+    
+    if (!alertActive) {
+      Blynk.virtualWrite(VPIN_ALERT_STATUS, "Normal");
+    }
+    
+    lastBlynkSend = millis();
+  }
+}
+
+// ================= DISPLAY STATUS =================
+void displayStatus() {
+  Serial.println("\n========================================");
+  Serial.println("        SENSOR STATUS REPORT");
+  Serial.println("========================================");
+  
+  Serial.print("🚶 PIR Motion    : ");
+  Serial.println(pirDetected ? "⚠ MOTION DETECTED" : "✅ No Motion");
+  
+  Serial.print("📐 Tilt Sensor   : ");
+  Serial.println(tiltDetected ? "⚠ TREE TILTED" : "✅ Normal");
+  
+  Serial.print("🔥 Flame Sensor  : ");
+  Serial.println(flameDetected ? "⚠ FIRE DETECTED!" : "✅ No Fire");
+  
+  Serial.print("💨 Smoke Level   : ");
+  Serial.print(smokeLevel);
+  Serial.println(smokeLevel > SMOKE_THRESHOLD ? " ⚠ HIGH" : " ✅ Normal");
+  
+  Serial.print("🌬️  Wind Speed    : ");
+  Serial.print(windSpeedKmh, 1);
+  Serial.println(windSpeedKmh > WIND_THRESHOLD_KMH ? " km/h ⚠ HIGH" : " km/h ✅");
+  
+  Serial.print("📍 GPS Location  : ");
+  if (gpsValid) {
+    Serial.print("✅ ");
+    Serial.print(gpsLatitude, 6);
+    Serial.print(", ");
+    Serial.println(gpsLongitude, 6);
+  } else {
+    Serial.println("⚠ Searching...");
+  }
+  
+  Serial.print("📱 GSM Status    : ");
+  Serial.println(gsmReady ? "✅ Ready" : "⚠ Not Available");
+  
+  Serial.print("📡 Blynk Status  : ");
+  Serial.println(Blynk.connected() ? "✅ Connected" : "⚠ Disconnected");
+  
+  Serial.println("========================================");
+  if (alertActive) {
+    Serial.println("⚠️  SYSTEM STATUS: 🚨 ALERT ACTIVE 🚨");
+  } else {
+    Serial.println("✅ SYSTEM STATUS: Normal - Forest Safe");
+  }
+  Serial.println("========================================\n");
+}
+
+// ================= BLYNK BUZZER CONTROL =================
+BLYNK_WRITE(VPIN_BUZZER) {
+  int value = param.asInt();
+  digitalWrite(BUZZER_PIN, value);
+  Serial.println(value ? "Buzzer ON from Blynk" : "Buzzer OFF from Blynk");
+}
